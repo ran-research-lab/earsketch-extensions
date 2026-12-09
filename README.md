@@ -71,9 +71,55 @@ To interact with EarSketch, extensions declare the permissions they need. The fo
 - `getColorTheme`: Read color theme
 - `getCurrentUser`: Read current user information
 - `getDawState`: Access DAW state
+- `getAudioSpectrum`: Read the frequency levels and waveform of the audio being played
 - `getEditorContents`: Read editor contents
 - `getPlaybackStatus`: Access playback status
 - `getScriptExecutionResult`: Access script execution results
 - `getTempoMap`: Access tempo map and beat timestamps
 - `pasteCode`: Insert code into the editor
 - `sidePanel`: Display a side panel
+- `provideApiFunctions`: Add functions to the EarSketch API (see below)
+
+## Adding functions to the EarSketch API
+
+An extension can add its own functions to the EarSketch API. When a student's script calls one, EarSketch
+sends the call to the extension's panel and the script waits for the answer. The value the extension
+returns goes back to the script. Throwing an error shows that error to the student.
+
+List the functions in the manifest and ask for the `provideApiFunctions` permission:
+
+```json
+"permissions": ["sidePanel", "provideApiFunctions"],
+"api_functions": [
+  {
+    "name": "fitDance",
+    "parameters": ["move", "start", "end"],
+    "description": "Dance a move from measure start up to measure end"
+  }
+]
+```
+
+Then answer the calls with `provideApiFunctions` from the SDK:
+
+```ts
+import { provideApiFunctions } from "@earsketch/extension-sdk"
+
+provideApiFunctions(
+  {
+    fitDance: ([move, start, end], { runId }) => {
+      // ...
+      return null
+    },
+  },
+  {
+    onScriptRunStarted: (runId) => {
+      /* forget the previous run's calls */
+    },
+  },
+)
+```
+
+The functions work in both Python and JavaScript, and appear in the editor's autocomplete while the
+extension is loaded. They cannot change the song itself, and they cannot reuse a name already in the
+EarSketch API. The extension must stay loaded while the script runs; EarSketch waits up to 10 seconds for
+each answer. See `extensions/dance-party` for a complete example.

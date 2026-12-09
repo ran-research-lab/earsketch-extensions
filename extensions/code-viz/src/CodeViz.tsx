@@ -1,131 +1,314 @@
-import { useCallback, useEffect, useState, type CSSProperties } from "react"
-import { requestEarSketch, type PlaybackStatus } from "@earsketch/extension-sdk"
+import { useEffect, useRef, useState } from "react"
+import {
+  requestEarSketch,
+  type AudioSpectrum,
+  type PlaybackStatus,
+} from "@earsketch/extension-sdk"
 
-function useExtCommsLogger() {
-  return useEffect(() => {
-    const onMessage = (event: MessageEvent) => {
-      console.log("[CodeViz] message received", {
-        origin: event.origin,
-        data: event.data,
-        sourceIsParent: event.source === window.parent,
-      })
+// EarSketch is always in 4/4.
+const BEATS_PER_MEASURE = 4
+// Beat length used when EarSketch does not report a tempo (older versions).
+const FALLBACK_BEAT_MS = 500
+// How often to ask for the playhead (for the readout) and for the audio (for the bars and scope).
+const STATUS_POLL_MS = 500
+const SPECTRUM_POLL_MS = 30
+
+const SEGMENTS = 16
+// How fast lit bars fall back down, in full heights per second.
+const BAR_RELEASE = 2.2
+const PEAK_HOLD_MS = 350
+const PEAK_GRAVITY = 1.6
+
+const COLORS = {
+  background: "#05080a",
+  frame: "#1b2a22",
+  lcd: "#7dff9b",
+  lcdDim: "#2b5a36",
+  green: "#3dff6e",
+  yellow: "#ffe14d",
+  red: "#ff4d4d",
+  scope: "#7dff9b",
+  grid: "#0f2016",
+}
+
+interface BeatClock {
+  isPlaying: boolean
+  /** Beats since the start of the song (0 = first beat of measure 1). */
+  beat: number
+  tempo: number | null
+}
+
+/** Extrapolate the playhead from the last status EarSketch sent. */
+function getBeatClock(status: PlaybackStatus | null, now: number): BeatClock {
+  if (!status?.isPlaying) {
+    const beat =
+      status?.position !== undefined
+        ? (status.position - 1) * BEATS_PER_MEASURE
+        : 0
+    return { isPlaying: false, beat, tempo: status?.tempo ?? null }
+  }
+  if (
+    status.tempo &&
+    status.position !== undefined &&
+    status.timestamp !== undefined
+  ) {
+    const beatMs = 60000 / status.tempo
+    const beat =
+      (status.position - 1) * BEATS_PER_MEASURE +
+      (now - status.timestamp) / beatMs
+    return { isPlaying: true, beat, tempo: status.tempo }
+  }
+  const beat = (now - status.lastChangeTimestamp) / FALLBACK_BEAT_MS
+  return { isPlaying: true, beat, tempo: null }
+}
+
+interface VisualizerState {
+  levels: number[]
+  peaks: number[]
+  peakTimes: number[]
+}
+
+function drawFrame(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  clock: BeatClock,
+  spectrum: AudioSpectrum | null,
+  state: VisualizerState,
+  now: number,
+  dt: number,
+) {
+  ctx.fillStyle = COLORS.background
+  ctx.fillRect(0, 0, width, height)
+
+  const pad = Math.max(8, Math.round(width * 0.04))
+  const lcdHeight = Math.max(22, Math.round(height * 0.09))
+  const scopeHeight = Math.round(height * 0.24)
+  const gap = pad
+  const barsTop = pad + lcdHeight + gap
+  const barsHeight = height - barsTop - gap - scopeHeight - pad
+  const scopeTop = barsTop + barsHeight + gap
+  const innerWidth = width - pad * 2
+
+  // --- LCD readout ---------------------------------------------------------
+  ctx.strokeStyle = COLORS.frame
+  ctx.lineWidth = 1
+  ctx.strokeRect(pad + 0.5, pad + 0.5, innerWidth - 1, lcdHeight - 1)
+  ctx.textBaseline = "middle"
+  const lcdY = pad + lcdHeight / 2
+  const measure = Math.floor(clock.beat / BEATS_PER_MEASURE) + 1
+  const beatInMeasure = (Math.floor(clock.beat) % BEATS_PER_MEASURE) + 1
+  const statusText = clock.isPlaying ? "▶ PLAY" : "■ STOP"
+  const tempoText = clock.tempo ? `${Math.round(clock.tempo)} BPM` : "--- BPM"
+  const positionText = `${tempoText}  ${String(measure).padStart(3, "0")}.${beatInMeasure}`
+  // Shrink the text until both halves fit side by side in the display.
+  const textPad = 8
+  const minGap = 12
+  let fontSize = lcdHeight * 0.55
+  ctx.font = `bold ${fontSize}px ui-monospace, Consolas, monospace`
+  const textWidth =
+    ctx.measureText(statusText).width + ctx.measureText(positionText).width
+  const available = innerWidth - textPad * 2 - minGap
+  if (textWidth > available) {
+    fontSize *= available / textWidth
+    ctx.font = `bold ${fontSize}px ui-monospace, Consolas, monospace`
+  }
+  ctx.fillStyle = COLORS.lcd
+  ctx.textAlign = "left"
+  ctx.fillText(statusText, pad + textPad, lcdY)
+  ctx.textAlign = "right"
+  ctx.fillText(positionText, pad + innerWidth - textPad, lcdY)
+
+  // --- Spectrum bars -------------------------------------------------------
+  // One bar per frequency band of the song, low notes on the left.
+  const bands = spectrum?.bands ?? []
+  const barCount = Math.max(1, bands.length || state.levels.length)
+  if (state.levels.length !== barCount) {
+    state.levels = new Array<number>(barCount).fill(0)
+    state.peaks = new Array<number>(barCount).fill(0)
+    state.peakTimes = new Array<number>(barCount).fill(0)
+  }
+  const barSlot = innerWidth / barCount
+  const barWidth = Math.max(2, barSlot * 0.72)
+  const segmentSlot = barsHeight / SEGMENTS
+  const segmentHeight = Math.max(1, segmentSlot * 0.7)
+
+  for (let i = 0; i < barCount; i++) {
+    const target = Math.max(0, Math.min(1, bands[i] ?? 0))
+
+    // Instant attack, gradual release: the classic analyzer look.
+    const released = state.levels[i] - BAR_RELEASE * dt
+    state.levels[i] = Math.max(target, released, 0)
+
+    if (state.levels[i] >= state.peaks[i]) {
+      state.peaks[i] = state.levels[i]
+      state.peakTimes[i] = now
+    } else if (now - state.peakTimes[i] > PEAK_HOLD_MS) {
+      state.peaks[i] = Math.max(
+        state.levels[i],
+        state.peaks[i] - PEAK_GRAVITY * dt,
+      )
     }
 
-    window.addEventListener("message", onMessage)
-    return () => window.removeEventListener("message", onMessage)
-  }, [])
+    const x = pad + i * barSlot + (barSlot - barWidth) / 2
+    const lit = Math.round(state.levels[i] * SEGMENTS)
+    for (let s = 0; s < SEGMENTS; s++) {
+      const fraction = s / SEGMENTS
+      const color =
+        fraction >= 0.82
+          ? COLORS.red
+          : fraction >= 0.58
+            ? COLORS.yellow
+            : COLORS.green
+      const y = barsTop + barsHeight - (s + 1) * segmentSlot
+      ctx.globalAlpha = s < lit ? 1 : 0.1
+      ctx.fillStyle = color
+      ctx.fillRect(x, y, barWidth, segmentHeight)
+    }
+    ctx.globalAlpha = 1
+
+    const peakSegment = Math.min(
+      SEGMENTS - 1,
+      Math.round(state.peaks[i] * SEGMENTS),
+    )
+    if (state.peaks[i] > 0.02) {
+      const y = barsTop + barsHeight - (peakSegment + 1) * segmentSlot
+      ctx.fillStyle = "#ffffff"
+      ctx.fillRect(x, y, barWidth, Math.max(1, segmentHeight * 0.5))
+    }
+  }
+
+  // --- Oscilloscope --------------------------------------------------------
+  ctx.strokeStyle = COLORS.grid
+  ctx.lineWidth = 1
+  ctx.strokeRect(pad + 0.5, scopeTop + 0.5, innerWidth - 1, scopeHeight - 1)
+  const midY = scopeTop + scopeHeight / 2
+  ctx.beginPath()
+  ctx.moveTo(pad, midY)
+  ctx.lineTo(pad + innerWidth, midY)
+  ctx.stroke()
+
+  // The song's actual waveform, slightly boosted so quiet passages still show.
+  const waveform = spectrum?.waveform ?? []
+  const amplitude = scopeHeight / 2 - 4
+  ctx.save()
+  ctx.strokeStyle = COLORS.scope
+  ctx.lineWidth = 2
+  ctx.shadowColor = COLORS.scope
+  ctx.shadowBlur = 8
+  ctx.beginPath()
+  const steps = Math.max(1, waveform.length - 1)
+  for (let k = 0; k <= steps; k++) {
+    const u = k / steps
+    const sample = Math.max(-1, Math.min(1, (waveform[k] ?? 0) * 1.5))
+    // Taper the ends so the trace starts and ends on the center line.
+    const taper = Math.sin(Math.PI * u)
+    const x = pad + u * innerWidth
+    const y = midY - sample * amplitude * taper
+    if (k === 0) ctx.moveTo(x, y)
+    else ctx.lineTo(x, y)
+  }
+  ctx.stroke()
+  ctx.restore()
 }
 
 export function CodeViz() {
-  useExtCommsLogger()
-  return <EarSketchStatus />
-}
-
-interface EditorDanceStyle extends CSSProperties {
-  "--dance-left": string
-  "--dance-right": string
-  "--dance-rise": string
-  "--dance-rebound": string
-  "--editor-background": string
-  "--editor-foreground": string
-}
-
-const stillEditorStyle: EditorDanceStyle = {
-  "--dance-left": "-4px",
-  "--dance-right": "4px",
-  "--dance-rise": "-12px",
-  "--dance-rebound": "-8px",
-  "--editor-background": "#ffffff",
-  "--editor-foreground": "#b79a6b",
-}
-
-function seededRandom(seed: number) {
-  let value = Math.trunc(seed) | 0
-
-  return () => {
-    value += 0x6d2b79f5
-    let result = value
-    result = Math.imul(result ^ (result >>> 15), result | 1)
-    result ^= result + Math.imul(result ^ (result >>> 7), result | 61)
-    return ((result ^ (result >>> 14)) >>> 0) / 4294967296
-  }
-}
-
-function getEditorDanceStyle(
-  playback: PlaybackStatus | null,
-): EditorDanceStyle {
-  if (!playback?.isPlaying) return stillEditorStyle
-
-  const random = seededRandom(playback.lastChangeTimestamp)
-  const horizontalMovement = 3 + random() * 2
-  const rise = 10 + random() * 5
-  const backgroundHue = Math.round(random() * 360)
-  const foregroundHue = Math.round(random() * 360)
-
-  return {
-    "--dance-left": `${-horizontalMovement.toFixed(2)}px`,
-    "--dance-right": `${horizontalMovement.toFixed(2)}px`,
-    "--dance-rise": `${-rise.toFixed(2)}px`,
-    "--dance-rebound": `${-(rise * 0.67).toFixed(2)}px`,
-    "--editor-background": `hsl(${backgroundHue} 65% 92%)`,
-    "--editor-foreground": `hsl(${foregroundHue} 55% 28%)`,
-  }
-}
-
-export function EarSketchStatus() {
-  const [editorContents, setEditorContents] = useState("")
-  const [playback, setPlayback] = useState<PlaybackStatus | null>(null)
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const statusRef = useRef<PlaybackStatus | null>(null)
+  const spectrumRef = useRef<AudioSpectrum | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const editorDanceStyle = getEditorDanceStyle(playback)
 
-  const refresh = useCallback(async () => {
-    try {
-      // Query sequentially because the current API responses do not include
-      // request IDs for matching concurrent requests.
-      const contents = await requestEarSketch<string>("getEditorContents")
-
-      const playbackStatus =
-        await requestEarSketch<PlaybackStatus>("getPlaybackStatus")
-
-      setError(null)
-      setEditorContents(contents)
-      setPlayback(playbackStatus)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "EarSketch request failed")
+  // Ask EarSketch for the audio as often as possible and for the playhead now and then.
+  // Requests go one at a time: EarSketch's replies carry no IDs to match them up.
+  useEffect(() => {
+    let cancelled = false
+    let lastStatusTime = -Infinity
+    const wait = (ms: number) =>
+      new Promise((resolve) => window.setTimeout(resolve, ms))
+    const poll = async () => {
+      while (!cancelled) {
+        try {
+          if (performance.now() - lastStatusTime >= STATUS_POLL_MS) {
+            lastStatusTime = performance.now()
+            statusRef.current =
+              await requestEarSketch<PlaybackStatus>("getPlaybackStatus")
+          }
+          spectrumRef.current =
+            await requestEarSketch<AudioSpectrum>("getAudioSpectrum")
+          if (!cancelled) setError(null)
+          await wait(SPECTRUM_POLL_MS)
+        } catch (err) {
+          if (cancelled) return
+          setError(
+            err instanceof Error ? err.message : "EarSketch request failed",
+          )
+          await wait(1000)
+        }
+      }
+    }
+    void poll()
+    return () => {
+      cancelled = true
     }
   }, [])
 
   useEffect(() => {
-    const initialRefresh = window.setTimeout(() => {
-      void refresh()
-    }, 0)
+    const canvas = canvasRef.current
+    const ctx = canvas?.getContext("2d")
+    if (!canvas || !ctx) return
 
-    // Poll if the extension should stay synchronized with EarSketch.
-    const interval = window.setInterval(() => {
-      void refresh()
-    }, 1000)
+    const resize = () => {
+      const ratio = window.devicePixelRatio || 1
+      const { width, height } = canvas.getBoundingClientRect()
+      canvas.width = Math.round(width * ratio)
+      canvas.height = Math.round(height * ratio)
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
+    }
+    resize()
+    const observer = new ResizeObserver(resize)
+    observer.observe(canvas)
+
+    const state: VisualizerState = {
+      levels: [],
+      peaks: [],
+      peakTimes: [],
+    }
+    let frame = 0
+    let last = performance.now()
+    const tick = (time: number) => {
+      const dt = Math.min(0.1, (time - last) / 1000)
+      last = time
+      const now = Date.now()
+      const { width, height } = canvas.getBoundingClientRect()
+      drawFrame(
+        ctx,
+        width,
+        height,
+        getBeatClock(statusRef.current, now),
+        spectrumRef.current,
+        state,
+        now,
+        dt,
+      )
+      frame = requestAnimationFrame(tick)
+    }
+    frame = requestAnimationFrame(tick)
 
     return () => {
-      window.clearTimeout(initialRefresh)
-      window.clearInterval(interval)
+      cancelAnimationFrame(frame)
+      observer.disconnect()
     }
-  }, [refresh])
+  }, [])
 
   return (
-    <main>
+    <main className="visualizer">
       {error && <p role="alert">{error}</p>}
-
-      <section>
-        {/* <h2>Editor contents</h2> */}
-        <pre
-          className={`editor-contents${
-            playback?.isPlaying ? " editor-contents--playing" : ""
-          }`}
-          style={editorDanceStyle}
-        >
-          <code>{editorContents}</code>
-        </pre>
-      </section>
+      <canvas
+        ref={canvasRef}
+        className="visualizer-canvas"
+        role="img"
+        aria-label="Retro music visualizer of the song that is playing"
+      />
     </main>
   )
 }

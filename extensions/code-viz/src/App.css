@@ -1,57 +1,22 @@
-.editor-contents {
-  width: fit-content;
-  max-width: 100%;
-  margin-inline: auto;
-  overflow: auto;
-  color: var(--editor-foreground);
-  background: var(--editor-background);
-  border-radius: 4px;
-  transform: translate3d(0, 0, 0);
-  transform-origin: center bottom;
-  transition:
-    color 180ms ease,
-    background-color 180ms ease;
+.visualizer {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #05080a;
 }
 
-.editor-contents code {
-  color: inherit;
-  background: transparent;
+.visualizer [role="alert"] {
+  padding: 4px 8px;
+  font-size: 14px;
+  color: #ff4d4d;
 }
 
-.editor-contents--playing {
-  animation: editor-contents-dance 600ms cubic-bezier(0.3, 0.7, 0.4, 1) infinite;
-  will-change: transform;
-}
-
-@keyframes editor-contents-dance {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
-  }
-
-  22% {
-    transform: translate3d(var(--dance-left), var(--dance-rise), 0)
-      rotate(-1deg) scale(1.015);
-  }
-
-  44% {
-    transform: translate3d(0, 2px, 0) rotate(0deg) scale(1.02, 0.98);
-  }
-
-  68% {
-    transform: translate3d(var(--dance-right), var(--dance-rebound), 0)
-      rotate(1deg) scale(1.01);
-  }
-
-  84% {
-    transform: translate3d(0, 1px, 0) rotate(0deg) scale(1.01, 0.99);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .editor-contents--playing {
-    animation: none;
-  }
+.visualizer-canvas {
+  flex: 1;
+  display: block;
+  width: 100%;
+  min-height: 0;
 }
 
 .counter {

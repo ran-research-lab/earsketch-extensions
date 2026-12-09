@@ -3,7 +3,7 @@
   "extension_api_version": "1",
   "name": "Code Viz",
   "version": "1.0",
-  "description": "Visualize your code",
+  "description": "A retro music visualizer of the song that is playing",
   "icons": {
     "32": "earsktch_extension_icon_32.png",
     "128": "earsktch_extension_icon_128.png"
@@ -11,5 +11,5 @@
   "side_panel": {
     "default_path": "index.html"
   },
-  "permissions": ["getEditorContents", "getPlaybackStatus", "sidePanel"]
+  "permissions": ["getPlaybackStatus", "getAudioSpectrum", "sidePanel"]
 }
